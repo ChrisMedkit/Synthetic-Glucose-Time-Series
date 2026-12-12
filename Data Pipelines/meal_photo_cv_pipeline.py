@@ -1,4 +1,27 @@
-"""Meal-photo pipeline with 5-fold person-level cross-validation: CGM + meal photos in, shared windows out."""
+"""Meal-photo CV pipeline (dataset 3): the with images 5 fold cv pipeline.
+
+This has the same glucose windows, people and folds as glucose_cv_pipeline.py, plus what each
+person ate. Gemini looks at each meal photo (and the after photo, when there is one) and
+estimates the carbs, protein, fat, fiber and how much got eaten. Those macros get spread over
+the next 4 hours as 4 digestion channels, and any meal after the prediction point is hidden,
+so the model never sees the future. It also builds 1 hour in, 2 hours out windows that start
+at each meal, and until the Gemini cache is filled it falls back on the logged CSV macros.
+
+Use it:
+    from meal_photo_cv_pipeline import load_data, for_ar, for_gru, K
+
+    for i in range(K):                       # tuning: one fit per fold, pool the val scores
+        data = load_data(fold=i)             # 30-31 train / 7-8 val people
+    data = load_data()                       # standard 31/7/7 split: final model, then test once
+    Z, M, who = data["train"]                # Z: (N, 24) glucose, M: (N, 24, 4) meal channels
+    x_gru, y_gru = for_gru(Z, M)             # GRU: (N, 23, 5) glucose + meals -> next hour
+    Zm, Mm, whom, meta = data["val_meals"]   # 1h before + 2h after each meal
+
+Fill the Gemini cache (needs GEMINI_API_KEY or GOOGLE_API_KEY):
+    ~/.venvs/aml/bin/python meal_photo_cv_pipeline.py --extract-gemini --max-new 50
+
+Run the checks:  ~/.venvs/aml/bin/python meal_photo_cv_pipeline.py
+"""
 
 from __future__ import annotations
 
@@ -16,6 +39,7 @@ import pandas as pd
 import requests
 from numpy.lib.stride_tricks import sliding_window_view
 
+# shared glucose cleaning
 from glucose_cv_pipeline import (
     DATA,
     HI,
@@ -28,16 +52,17 @@ from glucose_cv_pipeline import (
     make_split,
 )
 
-ZIP_PATH = Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros_dateshifted365.zip"
-CACHE_PATH = Path(__file__).with_name("gemini_meal_cache.jsonl")
-PROMPT_VERSION = "v1"
+ZIP_PATH = Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros_dateshifted365.zip"  # photos
+CACHE_PATH = Path(__file__).with_name("gemini_meal_cache.jsonl")  # stays local
+PROMPT_VERSION = "v1"  # cache version
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
-MEAL_CHANNELS = ("carb_fast", "carb_slow", "fat_prot_slow", "fiber_slow")
-DEFAULT_HORIZON = 12
-DEFAULT_MEAL_HORIZON = 24  # 2 hours post-meal
-KERNEL_STEPS = 48  # 4 hours of 5-minute steps
+MEAL_CHANNELS = ("carb_fast", "carb_slow", "fat_prot_slow", "fiber_slow")  # 4 digestion channels
+DEFAULT_HORIZON = 12  # 1h out
+DEFAULT_MEAL_HORIZON = 24  # 2h after meal
+KERNEL_STEPS = 48  # 4h digestion
 
+# gemini answer format
 GEMINI_SCHEMA = {
     "type": "object",
     "properties": {
@@ -70,10 +95,10 @@ GEMINI_SCHEMA = {
 
 
 def digestion_kernels() -> tuple[np.ndarray, np.ndarray]:
-    """Two normalized causal gut-absorption kernels on 5-minute steps (4h support)."""
+    """Fast and slow digestion curves over 4 hours, each adding up to 1."""
     dt = np.arange(0, KERNEL_STEPS * 5, 5, dtype=float) + 5.0
-    k_fast = dt * np.exp(-dt / 30.0)
-    k_slow = dt * np.exp(-dt / 75.0)
+    k_fast = dt * np.exp(-dt / 30.0)  # peaks ~30 min
+    k_slow = dt * np.exp(-dt / 75.0)  # peaks ~75 min
     return k_fast / k_fast.sum(), k_slow / k_slow.sum()
 
 
@@ -81,24 +106,25 @@ K_FAST, K_SLOW = digestion_kernels()
 
 
 def clean_amount_consumed(val) -> float:
-    """Normalize CGMacros' inconsistent Amount Consumed column to a [0, 1] eaten fraction.
+    """Turn CGMacros' messy Amount Consumed column into a 0-1 eaten fraction.
 
-    Subjects mix percentage (75, 100), single-meal indicator (1), item counts (2..8), and
-    multi-item percentages (200..900), while subjects 28 & 29 omit the column altogether.
+    People logged it all kinds of ways: percents (75, 100), a 1 for one meal, item counts
+    (2-8) and multi-item percents (200-900). People 28 and 29 skipped the column completely.
     """
-    if pd.isna(val):
+    if pd.isna(val):  # not logged
         return 1.0
     val = float(val)
-    if val <= 0:
+    if val <= 0:  # nothing eaten
         return 0.0
-    if val <= 10:
+    if val <= 10:  # flags, counts
         return 1.0
-    if val <= 100:
+    if val <= 100:  # percent
         return val / 100.0
-    return 1.0
+    return 1.0  # multi-item percents
 
 
 def _normalize_meal_type(raw) -> str:
+    """Clean up meal type names (all snacks become "snack")."""
     s = str(raw).strip().lower()
     if s.startswith("snack"):
         return "snack"
@@ -106,13 +132,17 @@ def _normalize_meal_type(raw) -> str:
 
 
 def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
-    """Load logged meals (with paired start/end photos) plus unlogged orphan food photos."""
+    """Gather every meal event with its photos.
+
+    That's each logged meal, its after photo (the first unlogged photo within 90 min), and
+    unlogged food photos taken 2+ hours after any logged meal (likely unlogged snacks).
+    """
     zip_names: set[str] = set()
     if zip_path.exists():
         with zipfile.ZipFile(zip_path) as zf:
             zip_names = {
                 n for n in zf.namelist() if "__MACOSX" not in n and not n.endswith("/")
-            }
+            }  # photos in zip
 
     rows = []
     for f in sorted(DATA.glob("CGMacros-0*/CGMacros-0*.csv")):
@@ -121,10 +151,10 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
         d.columns = d.columns.str.strip()
         d["ts"] = pd.to_datetime(d["Timestamp"])
 
-        named = d[d["Meal Type"].notna()].sort_values("ts").reset_index(drop=True)
+        named = d[d["Meal Type"].notna()].sort_values("ts").reset_index(drop=True)  # logged meals
         unlabelled = (
             d[d["Meal Type"].isna() & d["Image path"].notna()].sort_values("ts").copy()
-        )
+        )  # unlogged photos
         used_followups: set[int] = set()
 
         for idx, r in named.iterrows():
@@ -137,7 +167,7 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
             if sp_zip not in zip_names:
                 sp_zip = None
 
-            # Follow-up photos within 90 min before next logged meal are after-eating/leftover checks.
+            # leftover photo
             cand = unlabelled[
                 (unlabelled["ts"] > t_start)
                 & (unlabelled["ts"] < next_t)
@@ -154,6 +184,7 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
                     ep_zip = cand_zip
 
             ac_raw = r["Amount Consumed"] if "Amount Consumed" in d.columns else np.nan
+            # logged meal
             rows.append(
                 {
                     "person": p,
@@ -183,10 +214,10 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
                 }
             )
 
-        # Unlabelled photos >120 min after any logged meal are candidate unlogged snacks/meals.
+        # unlogged snacks
         named_ts = named["ts"].to_numpy()
         for row_idx, r in unlabelled.iterrows():
-            if row_idx in used_followups:
+            if row_idx in used_followups:  # already a leftover
                 continue
             t_obs = r["ts"]
             prior = named_ts[named_ts <= t_obs.to_datetime64()]
@@ -195,7 +226,7 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
                 if len(prior)
                 else np.inf
             )
-            if dt_prev_min > 120.0:
+            if dt_prev_min > 120.0:  # 2h+ gap
                 sp = r["Image path"]
                 sp_zip = (
                     f"CGMacros/CGMacros-{p:03d}/{sp}" if isinstance(sp, str) else None
@@ -224,6 +255,7 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
 
 
 def photo_cache_key(start_bytes: bytes, end_bytes: bytes | None = None) -> str:
+    """Make one cache key per photo pair (and prompt version)."""
     h = hashlib.sha256()
     h.update(PROMPT_VERSION.encode())
     h.update(b"|start|")
@@ -241,23 +273,23 @@ def extract_meal_with_gemini(
     model: str = DEFAULT_GEMINI_MODEL,
     timeout: int = 60,
 ) -> dict:
-    """Call Gemini Vision to estimate structured macronutrients and eaten fraction from meal photos."""
+    """Send the meal photo(s) to Gemini and get back macros and how much got eaten."""
     key = (
         api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    )
+    )  # key from env
     if not key:
         raise RuntimeError(
             "GEMINI_API_KEY (or GOOGLE_API_KEY) is required to extract macros from meal photos."
         )
 
-    if end_bytes:
+    if end_bytes:  # before + after
         prompt = (
             "Image 1 shows a meal BEFORE eating. Image 2 shows the plate AFTER eating. "
             "First check if Image 1 actually depicts food or a drink (set is_food_photo=false for text placeholders or blank images). "
             "Estimate the total served calories, carbs_g, protein_g, fat_g, and fiber_g visible in Image 1, "
             "and estimate eaten_fraction in [0.0, 1.0] by comparing leftovers in Image 2 against Image 1."
         )
-    else:
+    else:  # before only
         prompt = (
             "This photo shows a logged meal or snack before eating. "
             "First check if it actually depicts food or a drink (set is_food_photo=false for text placeholders or blank images). "
@@ -287,9 +319,9 @@ def extract_meal_with_gemini(
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {
-            "temperature": 0.1,
+            "temperature": 0.1,  # near deterministic
             "responseMimeType": "application/json",
-            "responseSchema": GEMINI_SCHEMA,
+            "responseSchema": GEMINI_SCHEMA,  # forced json
         },
     }
     resp = requests.post(url, params={"key": key}, json=payload, timeout=timeout)
@@ -299,7 +331,7 @@ def extract_meal_with_gemini(
 
 
 def load_gemini_cache(cache_path: Path = CACHE_PATH) -> dict[str, dict]:
-    """Read cached Gemini photo extractions keyed by photo_key."""
+    """Read the saved Gemini answers, keyed by photo."""
     cache: dict[str, dict] = {}
     if not cache_path.exists():
         return cache
@@ -322,7 +354,7 @@ def build_gemini_cache(
     model: str = DEFAULT_GEMINI_MODEL,
     sleep_s: float = 0.15,
 ) -> int:
-    """Populate `gemini_meal_cache.jsonl` incrementally for meals with photos."""
+    """Run Gemini on meal photos that aren't cached yet and save each answer as it comes."""
     if events is None:
         events = load_meal_events(zip_path)
     if people is not None:
@@ -343,9 +375,9 @@ def build_gemini_cache(
                 else None
             )
             pk = photo_cache_key(start_b, end_b)
-            if pk in cache:
+            if pk in cache:  # already done
                 continue
-            if max_new is not None and added >= max_new:
+            if max_new is not None and added >= max_new:  # call limit
                 break
             parsed = extract_meal_with_gemini(start_b, end_b, model=model)
             rec = {
@@ -359,11 +391,11 @@ def build_gemini_cache(
                 **parsed,
             }
             out.write(json.dumps(rec) + "\n")
-            out.flush()
+            out.flush()  # save right away
             cache[pk] = rec
             added += 1
             if sleep_s > 0:
-                time.sleep(sleep_s)
+                time.sleep(sleep_s)  # rate limit
     return added
 
 
@@ -374,13 +406,13 @@ def resolve_meal_macros(
     zip_path: Path = ZIP_PATH,
     allow_partial_gemini: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
-    """Attach cleaned net macros (`net_carbs`, `net_protein`, `net_fat`, `net_fiber`) to meal events.
+    """Give every meal its net macros (what was actually eaten), from Gemini or the CSV.
 
     macro_source:
-      - "gemini": requires Gemini photo extractions from `cache_path` (no CSV macro fallback).
-      - "csv_adjusted": uses cleaned dietitian CSV macros * normalized Amount Consumed.
-      - "hybrid": uses Gemini extractions whenever cached (recovering 0-cal meals, orphan photos,
-        and visual leftovers while filtering non-food cards) and cleaned CSV logs elsewhere.
+      - "gemini": photos only, so the Gemini cache has to be full (no CSV fallback).
+      - "csv_adjusted": the logged CSV macros times the cleaned Amount Consumed.
+      - "hybrid": Gemini when the photo is cached, the CSV otherwise. Gemini also picks up
+        0-calorie logs, unlogged snacks and leftovers, and drops photos that aren't food.
     """
     if macro_source not in {"gemini", "csv_adjusted", "hybrid"}:
         raise ValueError(f"Unknown macro_source={macro_source!r}")
@@ -389,6 +421,7 @@ def resolve_meal_macros(
     zf = zipfile.ZipFile(zip_path) if cache and zip_path.exists() else None
 
     resolved = []
+    # audit counts
     stats = {
         "macro_source": macro_source,
         "gemini_used": 0,
@@ -409,27 +442,28 @@ def resolve_meal_macros(
                 end_b = zf.read(r["end_photo"]) if has_ep else None
                 gem = cache.get(photo_cache_key(start_b, end_b))
 
-            if gem is not None:
-                if not gem.get("is_food_photo", True):
+            if gem is not None:  # gemini macros
+                if not gem.get("is_food_photo", True):  # not food
                     stats["nonfood_dropped"] += 1
                     continue
                 frac = float(np.clip(gem.get("eaten_fraction", 1.0), 0.0, 1.0))
+                # capped, times eaten
                 net_c = float(np.clip(gem.get("carbs_g", 0.0), 0.0, 300.0)) * frac
                 net_p = float(np.clip(gem.get("protein_g", 0.0), 0.0, 200.0)) * frac
                 net_f = float(np.clip(gem.get("fat_g", 0.0), 0.0, 200.0)) * frac
                 net_fib = float(np.clip(gem.get("fiber_g", 0.0), 0.0, 60.0)) * frac
                 src = "gemini"
                 stats["gemini_used"] += 1
-            else:
+            else:  # csv fallback
                 if has_sp:
-                    stats["uncached_with_photo"] += 1
+                    stats["uncached_with_photo"] += 1  # still uncached
                 if macro_source == "gemini":
                     if not allow_partial_gemini:
                         continue
                     continue
                 if r["event_kind"] != "logged_meal":
-                    continue  # orphan photos have no CSV macros
-                if r["csv_calories"] == 0 and has_sp:
+                    continue  # no csv macros
+                if r["csv_calories"] == 0 and has_sp:  # 0-cal logs
                     stats["zero_cal_with_photo"] += 1
                     if r["amount_fraction"] > 0:
                         stats["zero_cal_nonzero_amount"] += 1
@@ -460,6 +494,7 @@ def resolve_meal_macros(
         if zf is not None:
             zf.close()
 
+    # gemini needs cache
     if (
         macro_source == "gemini"
         and stats["gemini_used"] == 0
@@ -489,13 +524,13 @@ def resolve_meal_macros(
 def convolve_meals_on_grid(
     index: pd.DatetimeIndex, meals_p: pd.DataFrame
 ) -> np.ndarray:
-    """Map meal events onto a 5-min index using causal fast/slow physiological kernels."""
+    """Spread each meal's macros over the next 4 hours on the 5-minute grid."""
     n = len(index)
-    if meals_p is None or len(meals_p) == 0:
+    if meals_p is None or len(meals_p) == 0:  # no meals
         return np.zeros((n, len(MEAL_CHANNELS)), dtype=float)
 
-    imp = pd.DataFrame(0.0, index=index, columns=["c", "pf", "fib"])
-    # Sum meals that round onto the same 5-minute slot instead of overwriting one.
+    imp = pd.DataFrame(0.0, index=index, columns=["c", "pf", "fib"])  # meal spikes
+    # add same-slot meals
     grouped = meals_p.groupby("t5")[
         ["net_carbs", "net_fat", "net_protein", "net_fiber"]
     ].sum()
@@ -504,10 +539,11 @@ def convolve_meals_on_grid(
         imp.loc[common, "c"] = grouped.loc[common, "net_carbs"].to_numpy()
         imp.loc[common, "pf"] = (
             grouped.loc[common, "net_fat"] + 0.5 * grouped.loc[common, "net_protein"]
-        ).to_numpy()
+        ).to_numpy()  # fat, half protein
         imp.loc[common, "fib"] = grouped.loc[common, "net_fiber"].to_numpy()
 
     arr = imp.to_numpy()
+    # 4 digestion channels
     return np.column_stack(
         [
             np.convolve(arr[:, 0], K_FAST)[:n],
@@ -528,10 +564,10 @@ def macros_to_meal_grid(
     meal_step: int = HIST - 1,
     meal_scale: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Build a (total_steps, 4) causal meal matrix for counterfactual single-photo simulation."""
+    """Meal channels for one made-up meal (photo -> curves demo, "what if I eat this")."""
     frac = float(np.clip(eaten_fraction, 0.0, 1.0))
     arr = np.zeros((total_steps, 3), dtype=float)
-    arr[meal_step] = [
+    arr[meal_step] = [  # meal at t0
         float(np.clip(carbs_g, 0.0, 300.0)) * frac,
         float(np.clip(fat_g, 0.0, 200.0) + 0.5 * np.clip(protein_g, 0.0, 200.0)) * frac,
         float(np.clip(fiber_g, 0.0, 60.0)) * frac,
@@ -545,7 +581,7 @@ def macros_to_meal_grid(
         ]
     )
     if meal_scale is not None:
-        out = out / meal_scale
+        out = out / meal_scale  # same scale
     return out
 
 
@@ -556,18 +592,18 @@ def _causal_mask_window(
     meals_p: pd.DataFrame,
     horizon: int,
 ) -> np.ndarray:
-    """Zero out any unannounced meal occurring strictly after prediction time t0 (t_meal > t0)."""
+    """Take out any meal eaten after the prediction point (t0), so nothing leaks from the future."""
     if meals_p is None or len(meals_p) == 0:
         return m_slice
-    t0 = t_win[HIST - 1]
+    t0 = t_win[HIST - 1]  # prediction point
     t_end = t_win[HIST + horizon - 1]
-    future = meals_p[(meals_p["t5"] > t0) & (meals_p["t5"] <= t_end)]
+    future = meals_p[(meals_p["t5"] > t0) & (meals_p["t5"] <= t_end)]  # future meals
     if len(future) == 0:
         return m_slice
 
     out = m_slice.copy()
     sub = convolve_meals_on_grid(t_win[HIST:], future)
-    out[HIST:] = np.maximum(0.0, out[HIST:] - sub)
+    out[HIST:] = np.maximum(0.0, out[HIST:] - sub)  # subtract them
     return out
 
 
@@ -579,7 +615,7 @@ def timeline_windows(
     horizon: int,
     step: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build causal (glucose, meal_channels, person) windows matching `glucose_cv_pipeline.windows`."""
+    """Same glucose windows as glucose_cv_pipeline, plus each window's meal channels."""
     total = HIST + horizon
     Z_all, M_all, who = [], [], []
     for p in people:
@@ -595,29 +631,29 @@ def timeline_windows(
         )
 
         ok = ~np.isnan(v)
-        run = np.cumsum(~ok)
+        run = np.cumsum(~ok)  # stretch ids
         for r in np.unique(run[ok]):
-            mask = ok & (run == r)
+            mask = ok & (run == r)  # one stretch
             x = v[mask]
             if len(x) < total:
                 continue
             m_run = mg[mask]
             idx_run = s.index[mask]
 
-            zw = sliding_window_view(x, total)[::step]
+            zw = sliding_window_view(x, total)[::step]  # glucose windows
             mw = sliding_window_view(m_run, (total, len(MEAL_CHANNELS)))[:, 0][
                 ::step
-            ].copy()
+            ].copy()  # meal windows
 
             if has_meals and len(fut_times):
-                # Subtract future meals (> t0) only on windows whose horizon actually hits one.
+                # hide future meals
                 t_arr = idx_run.to_numpy()
                 starts = np.arange(0, len(x) - total + 1, step)
                 t0_ns = t_arr[starts + HIST - 1]
                 tend_ns = t_arr[starts + total - 1]
                 has_fut = np.searchsorted(
                     fut_times, tend_ns, side="right"
-                ) > np.searchsorted(fut_times, t0_ns, side="right")
+                ) > np.searchsorted(fut_times, t0_ns, side="right")  # meal ahead?
                 for wi in np.flatnonzero(has_fut):
                     start = int(starts[wi])
                     mw[wi] = _causal_mask_window(
@@ -636,7 +672,7 @@ def meal_anchored_windows(
     people: np.ndarray,
     horizon: int = DEFAULT_MEAL_HORIZON,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame]:
-    """Extract clean (1h history + `horizon` out) windows anchored at each meal start t0."""
+    """Cut a 1 hour before, 2 hours after window around each meal (only if it's gap-free)."""
     total = HIST + horizon
     p_set = set(int(p) for p in people)
     sub = meals_df[meals_df["person"].isin(p_set)]
@@ -645,14 +681,14 @@ def meal_anchored_windows(
     for p, mp in sub.groupby("person"):
         s = grid[int(p)]
         for _, r in mp.iterrows():
-            t0 = r["t5"]
+            t0 = r["t5"]  # meal time
             idx_win = pd.date_range(
                 t0 - pd.Timedelta(minutes=5 * (HIST - 1)), periods=total, freq="5min"
             )
             g_win = s.reindex(idx_win).to_numpy()
-            if np.isnan(g_win).any():
+            if np.isnan(g_win).any():  # skip gaps
                 continue
-            # Causal masking: include this meal (<= t0) and prior meals (up to 4h carryover), exclude > t0.
+            # no future meals
             known = mp[
                 (mp["t5"] <= t0)
                 & (mp["t5"] >= idx_win[0] - pd.Timedelta(minutes=KERNEL_STEPS * 5))
@@ -662,7 +698,7 @@ def meal_anchored_windows(
                 idx_win[-1],
                 freq="5min",
             )
-            m_win = convolve_meals_on_grid(full_idx, known)[-total:]
+            m_win = convolve_meals_on_grid(full_idx, known)[-total:]  # 4h carryover
             Z_list.append(g_win)
             M_list.append(m_win)
             who_list.append(int(p))
@@ -710,11 +746,12 @@ def load_data(
     fold: int | None = None,
     k: int = K,
 ) -> dict:
-    """Load CGMacros CGM + meal-photo pipeline for ARX and GRU models.
+    """Build glucose + meal windows for one fold (or the final split), ready for the models.
 
-    fold=None: the standard 31/7/7 split. fold=i: CV fold i of the 38 dev people (same test people).
+    fold=None gives the standard 31/7/7 split; fold=i gives cv fold i of the 38 dev people.
+    The test people are the same either way.
     """
-    grid, group = load_people()
+    grid, group = load_people()  # dataset 2 cleaning
     split = make_split(grid, group, seed, fold, k)
 
     events = load_meal_events(zip_path)
@@ -730,11 +767,13 @@ def load_data(
     )
     mgrid = {
         p: convolve_meals_on_grid(s.index, meals_by_p.get(p)) for p, s in grid.items()
-    }
+    }  # meal channels
 
+    # train-only scaling
     log_train = np.log(np.concatenate([grid[p].dropna() for p in split["train"]]))
     mu, sd = float(log_train.mean()), float(log_train.std())
 
+    # 95th pct scale
     m_tr_cat = np.concatenate([mgrid[p] for p in split["train"]])
     meal_scale = np.array(
         [
@@ -747,11 +786,11 @@ def load_data(
     )
 
     def scale_g(x: np.ndarray) -> np.ndarray:
-        return (np.log(x) - mu) / sd
+        return (np.log(x) - mu) / sd  # log + z
 
     def unscale(z: np.ndarray) -> np.ndarray:
         with np.errstate(over="ignore"):
-            return np.clip(np.exp(z * sd + mu), LO, HI)
+            return np.clip(np.exp(z * sd + mu), LO, HI)  # back to mg/dL
 
     def get_timeline(
         people: np.ndarray, step: int
@@ -770,20 +809,20 @@ def load_data(
         return scale_g(Z), M / meal_scale, who, meta
 
     return {
-        "train": get_timeline(split["train"], 1),
-        "val": get_timeline(split["val"], 1),
-        "val_hourly": get_timeline(split["val"], horizon),
-        "test_hourly": get_timeline(split["test"], horizon),
-        "train_meals": get_meals(split["train"]),
+        "train": get_timeline(split["train"], 1),  # every 5 min
+        "val": get_timeline(split["val"], 1),  # early stopping
+        "val_hourly": get_timeline(split["val"], horizon),  # tuning scores
+        "test_hourly": get_timeline(split["test"], horizon),  # final test, once
+        "train_meals": get_meals(split["train"]),  # 2h after meals
         "val_meals": get_meals(split["val"]),
-        "test_meals": get_meals(split["test"]),
+        "test_meals": get_meals(split["test"]),  # untouched so far
         "split": split,
         "group": group,
         "unscale": unscale,
         "meal_scale": meal_scale,
         "meal_channels": MEAL_CHANNELS,
         "glucose_stats": (mu, sd),
-        "audit": audit,
+        "audit": audit,  # gemini vs csv
         "events": events,
     }
 
@@ -791,7 +830,7 @@ def load_data(
 def for_ar(
     Z: np.ndarray, M: np.ndarray, p: int = 11, step: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ARX design matrix `[glucose_lags(p), meal_channels_at_target]` and target `Z[:, HIST + step]`."""
+    """ARX input: the last p readings plus the meal channels, and the next reading."""
     t = HIST + step
     lags = Z[:, t - p : t][:, ::-1]
     X = np.column_stack([lags, M[:, t]])
@@ -799,13 +838,14 @@ def for_ar(
 
 
 def for_gru(Z: np.ndarray, M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return GRU inputs `(N, T-1, 1 + F)` pairing reading `j` with meal state `j+1`, and future targets `Z[:, HIST:]`."""
+    """GRU input: each reading paired with the next step's meal state, and the next-hour targets."""
     z_in = Z[:, :-1, None].astype("float32")
-    m_in = M[:, 1:].astype("float32")
+    m_in = M[:, 1:].astype("float32")  # next-step meals
     return np.concatenate([z_in, m_in], axis=-1), Z[:, HIST:].astype("float32")
 
 
 def _main():
+    """Optionally fill the Gemini cache, then run the self-checks."""
     parser = argparse.ArgumentParser(
         description="Meal-aware multimodal CGM data pipeline"
     )
@@ -826,7 +866,7 @@ def _main():
     )
     args = parser.parse_args()
 
-    if args.extract_gemini:
+    if args.extract_gemini:  # fill cache
         added = build_gemini_cache(max_new=args.max_new, model=args.model)
         print(f"Added {added} Gemini photo extractions to {CACHE_PATH}")
 
@@ -838,6 +878,7 @@ def _main():
     dt = time.perf_counter() - t0
     print(f"Loaded meal pipeline ({args.source}) in {dt:.2f}s | audit={data['audit']}")
 
+    # matches dataset 2
     for fold in (None, 0):
         d = data if fold is None else load_data(macro_source=args.source, fold=fold)
         base = base_dp.load_data(fold=fold)
@@ -851,7 +892,7 @@ def _main():
                 Mm.shape == (len(Zm), Zm.shape[1], len(MEAL_CHANNELS))
                 and np.isfinite(Mm).all()
             )
-            assert (Mm >= 0).all()
+            assert (Mm >= 0).all()  # no negative meals
             if fold is None:
                 print(
                     f"{part:12s} {len(set(whom)):3d} people {len(Zm):7,} windows (exact glucose match)"
@@ -860,6 +901,7 @@ def _main():
         f"Fold 0 matches glucose_cv_pipeline too ({len(d['split']['val'])} val people)."
     )
 
+    # meal windows
     for part in ("train_meals", "val_meals", "test_meals"):
         Zm, Mm, whom, meta = data[part]
         assert (
@@ -869,6 +911,7 @@ def _main():
         )
         print(f"{part:12s} {len(set(whom)):3d} people {len(Zm):7,} 2h meal windows")
 
+    # same target
     Ztr, Mtr, _ = data["train"]
     X_ar, nxt = for_ar(Ztr, Mtr, p=11)
     x_gru, y_gru = for_gru(Ztr, Mtr)
@@ -876,6 +919,7 @@ def _main():
     assert np.allclose(X_ar[:, 0], x_gru[:, HIST - 1, 0], atol=1e-6)
     assert np.allclose(X_ar[:, 11:], x_gru[:, HIST - 1, 1:], atol=1e-6)
 
+    # no future leaks
     p_test = int(data["split"]["val"][0])
     s_test = load_person(DATA / f"CGMacros-{p_test:03d}" / f"CGMacros-{p_test:03d}.csv")
     ev_p = data["events"]
@@ -913,7 +957,7 @@ def _main():
         "Expected at least one window containing a future meal to verify causal masking"
     )
 
-    # 4. Both ARX and Meal-GRU run cleanly on the windows.
+    # both models run
     A = np.column_stack([np.ones(len(X_ar)), X_ar])
     coef = np.linalg.lstsq(A, nxt, rcond=None)[0]
     assert (nxt - A @ coef).std() < (nxt - X_ar[:, 0]).std()
