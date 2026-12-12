@@ -1,11 +1,13 @@
-"""Meal-photo CV pipeline (dataset 3): the with images 5 fold cv pipeline.
+"""Meal-photo CV pipeline: the with images 5 fold cv pipeline.
 
 This has the same glucose windows, people and folds as glucose_cv_pipeline.py, plus what each
-person ate. Gemini looks at each meal photo (and the after photo, when there is one) and
-estimates the carbs, protein, fat, fiber and how much got eaten. Those macros get spread over
-the next 4 hours as 4 digestion channels, and any meal after the prediction point is hidden,
-so the model never sees the future. It also builds 1 hour in, 2 hours out windows that start
-at each meal, and until the Gemini cache is filled it falls back on the logged CSV macros.
+person ate, so we can check how well the models handle glucose rises around meals. Each meal
+lines up with the glucose window whose history ends at the last 5-minute reading before the
+meal, and we keep it only if it has a full 12 readings in and 12 readings out. Meal info starts
+with the recorded CSV macros (carbs, protein, fat, fiber), and Gemini estimates from the meal
+photos are the add-on if time allows. The macros get spread over the next 4 hours as 4
+digestion channels, and any meal after the prediction point is hidden so the model never sees
+the future.
 
 Use it:
     from meal_photo_cv_pipeline import load_data, for_ar, for_gru, K
@@ -15,7 +17,9 @@ Use it:
     data = load_data()                       # standard 31/7/7 split: final model, then test once
     Z, M, who = data["train"]                # Z: (N, 24) glucose, M: (N, 24, 4) meal channels
     x_gru, y_gru = for_gru(Z, M)             # GRU: (N, 23, 5) glucose + meals -> next hour
-    Zm, Mm, whom, meta = data["val_meals"]   # 1h before + 2h after each meal
+    Zm, Mm, whom, meta = data["val_meals"]   # 1h before + 1h after each meal
+    meta[["net_carbs", "net_fiber"]]         # meal features at meal start
+    data = load_data(macro_source="gemini")  # photo macros (once the cache is full)
 
 Fill the Gemini cache (needs GEMINI_API_KEY or GOOGLE_API_KEY):
     ~/.venvs/aml/bin/python meal_photo_cv_pipeline.py --extract-gemini --max-new 50
@@ -50,6 +54,7 @@ from glucose_cv_pipeline import (
     load_people,
     load_person,
     make_split,
+    train_stats,
 )
 
 ZIP_PATH = Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros_dateshifted365.zip"  # photos
@@ -59,7 +64,7 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 MEAL_CHANNELS = ("carb_fast", "carb_slow", "fat_prot_slow", "fiber_slow")  # 4 digestion channels
 DEFAULT_HORIZON = 12  # 1h out
-DEFAULT_MEAL_HORIZON = 24  # 2h after meal
+DEFAULT_MEAL_HORIZON = 12  # 1h after meal
 KERNEL_STEPS = 48  # 4h digestion
 
 # gemini answer format
@@ -189,7 +194,7 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
                 {
                     "person": p,
                     "ts": t_start,
-                    "t5": t_start.round("5min"),
+                    "t5": t_start.floor("5min"),  # last grid point before
                     "event_kind": "logged_meal",
                     "meal_type": _normalize_meal_type(r["Meal Type"]),
                     "csv_calories": float(r["Calories"])
@@ -236,7 +241,7 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
                         {
                             "person": p,
                             "ts": t_obs,
-                            "t5": t_obs.round("5min"),
+                            "t5": t_obs.floor("5min"),
                             "event_kind": "orphan_photo",
                             "meal_type": "unlogged_photo",
                             "csv_calories": np.nan,
@@ -672,7 +677,7 @@ def meal_anchored_windows(
     people: np.ndarray,
     horizon: int = DEFAULT_MEAL_HORIZON,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame]:
-    """Cut a 1 hour before, 2 hours after window around each meal (only if it's gap-free)."""
+    """Cut a 1 hour before, 1 hour after window around each meal (only if it's gap-free)."""
     total = HIST + horizon
     p_set = set(int(p) for p in people)
     sub = meals_df[meals_df["person"].isin(p_set)]
@@ -739,7 +744,7 @@ def load_data(
     seed: int = 0,
     horizon: int = DEFAULT_HORIZON,
     meal_horizon: int = DEFAULT_MEAL_HORIZON,
-    macro_source: str = "hybrid",
+    macro_source: str = "csv_adjusted",  # recorded macros first
     cache_path: Path = CACHE_PATH,
     zip_path: Path = ZIP_PATH,
     allow_partial_gemini: bool = False,
@@ -751,7 +756,7 @@ def load_data(
     fold=None gives the standard 31/7/7 split; fold=i gives cv fold i of the 38 dev people.
     The test people are the same either way.
     """
-    grid, group = load_people()  # dataset 2 cleaning
+    grid, group = load_people()  # same glucose cleaning
     split = make_split(grid, group, seed, fold, k)
 
     events = load_meal_events(zip_path)
@@ -769,9 +774,7 @@ def load_data(
         p: convolve_meals_on_grid(s.index, meals_by_p.get(p)) for p, s in grid.items()
     }  # meal channels
 
-    # train-only scaling
-    log_train = np.log(np.concatenate([grid[p].dropna() for p in split["train"]]))
-    mu, sd = float(log_train.mean()), float(log_train.std())
+    mu, sd = train_stats(grid, split)  # train-only scaling
 
     # 95th pct scale
     m_tr_cat = np.concatenate([mgrid[p] for p in split["train"]])
@@ -786,11 +789,10 @@ def load_data(
     )
 
     def scale_g(x: np.ndarray) -> np.ndarray:
-        return (np.log(x) - mu) / sd  # log + z
+        return (x - mu) / sd  # z-score
 
     def unscale(z: np.ndarray) -> np.ndarray:
-        with np.errstate(over="ignore"):
-            return np.clip(np.exp(z * sd + mu), LO, HI)  # back to mg/dL
+        return np.clip(z * sd + mu, LO, HI)  # back to mg/dL
 
     def get_timeline(
         people: np.ndarray, step: int
@@ -813,7 +815,7 @@ def load_data(
         "val": get_timeline(split["val"], 1),  # early stopping
         "val_hourly": get_timeline(split["val"], horizon),  # tuning scores
         "test_hourly": get_timeline(split["test"], horizon),  # final test, once
-        "train_meals": get_meals(split["train"]),  # 2h after meals
+        "train_meals": get_meals(split["train"]),  # meal windows
         "val_meals": get_meals(split["val"]),
         "test_meals": get_meals(split["test"]),  # untouched so far
         "split": split,
@@ -861,7 +863,7 @@ def _main():
     parser.add_argument(
         "--source",
         type=str,
-        default="hybrid",
+        default="csv_adjusted",
         choices=["hybrid", "csv_adjusted", "gemini"],
     )
     args = parser.parse_args()
@@ -878,7 +880,7 @@ def _main():
     dt = time.perf_counter() - t0
     print(f"Loaded meal pipeline ({args.source}) in {dt:.2f}s | audit={data['audit']}")
 
-    # matches dataset 2
+    # matches glucose pipeline
     for fold in (None, 0):
         d = data if fold is None else load_data(macro_source=args.source, fold=fold)
         base = base_dp.load_data(fold=fold)
@@ -909,7 +911,7 @@ def _main():
             and np.isfinite(Zm).all()
             and np.isfinite(Mm).all()
         )
-        print(f"{part:12s} {len(set(whom)):3d} people {len(Zm):7,} 2h meal windows")
+        print(f"{part:12s} {len(set(whom)):3d} people {len(Zm):7,} 1h meal windows")
 
     # same target
     Ztr, Mtr, _ = data["train"]
