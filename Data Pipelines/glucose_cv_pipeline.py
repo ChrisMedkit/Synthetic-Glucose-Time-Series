@@ -1,22 +1,26 @@
-"""Glucose CV pipeline (dataset 2): the no images 5 fold cv pipeline.
+"""Glucose CV pipeline: the no images 5 fold cv pipeline.
 
-This is the main glucose-only pipeline that the GRU trains on, and my teammate's AR can use
-the same one. It pulls only the real 5-minute Dexcom readings out of CGMacros (the 1-minute
-rows in between are filled in), cleans them, and never fills gaps. People get split 31/7/7 by
-diabetes group, and the 38 non-test people get rotated through 5 folds so every keep or drop
-call is judged on everyone, not just 7 people. Glucose is log scaled using only the training
-people, then cut into 1 hour in, 1 hour out windows, and the 7 test people stay locked until
-the final run.
+This is the main glucose-only pipeline, and both models use it: the GRU trains on it, and my
+teammate's AR reads the shared cgmacros_windows.npz it writes. It pulls only the real 5-minute
+Dexcom readings out of CGMacros (the 1-minute rows in between are filled in), cleans them, and
+never fills gaps. People get split 31/7/7 by diabetes group, and the 38 non-test people get
+rotated through 5 folds so every keep or drop call is judged on everyone, not just 7 people.
+Windows are 1 hour in, 1 hour out: the AR uses them in mg/dL, and the GRU gets them z-scored
+with one mean and SD from the training people's readings, then back to mg/dL before scoring.
+The 7 test people stay locked until the final run.
 
 Use it:
     from glucose_cv_pipeline import load_data, for_ar, for_gru, K
 
     for i in range(K):                 # tuning: one fit per fold, pool the val scores
         data = load_data(fold=i)       # 30-31 train / 7-8 val people
-        Z, who = data["train"]         # Z: (windows, 24) scaled readings, who: whose window
+        Z, who = data["train"]         # Z: (windows, 24) z-scored readings, who: whose window
         x, y = for_gru(Z)              # GRU: readings in order -> next hour
     final = load_data()                # standard 31/7/7 split: final model, then test once
     mgdl = final["unscale"](Z)         # back to mg/dL
+
+Write the shared file (mg/dL, my teammate's key names: X_train, y_train, X_validation, ...):
+    ~/.venvs/aml/bin/python glucose_cv_pipeline.py --save      # -> ~/Datasets/cgm/cgmacros/
 
 Run the checks:  ~/.venvs/aml/bin/python glucose_cv_pipeline.py
 """
@@ -29,6 +33,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 from sklearn.model_selection import StratifiedKFold, train_test_split
 
 DATA = Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros"  # outside onedrive
+NPZ_PATH = DATA.parent / "cgmacros_windows.npz"  # shared file
 LO, HI, MAX_JUMP = (
     40,
     400,
@@ -123,22 +128,56 @@ def make_split(grid, group, seed=0, fold=None, k=K):
     return split if fold is None else dev_folds(split, group, k, seed)[fold]
 
 
+def train_stats(grid, split):
+    """One mean and SD (mg/dL) from the training people's readings, each reading once."""
+    train = np.concatenate([grid[p].dropna() for p in split["train"]])  # no window overlap
+    return float(train.mean()), float(train.std())
+
+
+def save_npz(path=NPZ_PATH, seed=0):
+    """Write the shared cgmacros_windows.npz in mg/dL that both models use."""
+    grid, group = load_people()
+    split = make_split(grid, group, seed)
+    folds = dev_folds(split, group, K, seed)
+    fold_of = {p: i for i, f in enumerate(folds) for p in f["val"]}  # cv fold
+    people = np.array(sorted(grid))
+    out = {}
+    for key, part, step in [
+        ("train", "train", 1),  # every 5 min
+        ("validation", "val", 1),  # early stopping
+        ("validation_hourly", "val", HORIZON),  # tuning scores
+        ("test", "test", HORIZON),  # final test, once
+    ]:
+        X, who = windows(grid, split[part], step)
+        out[f"X_{key}"] = X[:, :HIST].astype("float32")  # 12 in
+        out[f"y_{key}"] = X[:, HIST:].astype("float32")  # 12 out
+        out[f"who_{key}"] = who
+    mu, sd = train_stats(grid, split)
+    out.update(
+        people=people,
+        group=group.loc[people].to_numpy(dtype=str),
+        fold=np.array([fold_of.get(p, -1) for p in people]),  # -1 = test
+        train_mean=mu,  # for the GRU
+        train_sd=sd,
+    )
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **out)
+    return Path(path)
+
+
 def load_data(seed=0, fold=None, k=K):
-    """Build scaled windows for one fold (or the final split), ready for the models."""
+    """Build z-scored windows for one fold (or the final split), ready for the models."""
     grid, group = load_people()
     split = make_split(grid, group, seed, fold, k)
 
-    # train-only scaling
-    log_train = np.log(np.concatenate([grid[p].dropna() for p in split["train"]]))
-    mu, sd = log_train.mean(), log_train.std()
+    mu, sd = train_stats(grid, split)  # train-only scaling
 
     def scaled(people, step):
         X, who = windows(grid, people, step)
-        return (np.log(X) - mu) / sd, who  # log + z
+        return (X - mu) / sd, who  # z-score
 
     def unscale(z):
-        with np.errstate(over="ignore"):
-            return np.clip(np.exp(z * sd + mu), LO, HI)  # back to mg/dL
+        return np.clip(z * sd + mu, LO, HI)  # back to mg/dL
 
     return {
         "train": scaled(split["train"], 1),  # every 5 min
@@ -166,7 +205,17 @@ def for_gru(Z):
 
 # self-checks
 if __name__ == "__main__":
+    import argparse
+    import tempfile
+
     import torch
+
+    parser = argparse.ArgumentParser(description="Glucose CV pipeline")
+    parser.add_argument(
+        "--save", nargs="?", const=NPZ_PATH, metavar="PATH",
+        help=f"write the shared cgmacros_windows.npz (default {NPZ_PATH})",
+    )
+    args = parser.parse_args()
 
     data = load_data()
     s, Z = data["split"], data["train"][0]
@@ -225,4 +274,23 @@ if __name__ == "__main__":
     print(
         f"{len(folds)} folds: train {[len(f['train']) for f in folds]}, val {[len(f['val']) for f in folds]}"
     )
+
+    # z-score round trip
+    mu, sd = data["glucose_stats"]
+    Zt, _ = data["test_hourly"]
+    assert abs(Zt.mean()) < 1 and 0.5 < Zt.std() < 2  # roughly standard
+    raw_test, _ = windows(load_people()[0], s["test"], HORIZON)
+    assert np.allclose(data["unscale"](Zt), raw_test)  # back to mg/dL
+
+    # shared npz
+    with tempfile.TemporaryDirectory() as tmp:
+        npz = np.load(save_npz(Path(tmp) / "cgmacros_windows.npz"))
+        assert np.allclose(npz["X_test"], raw_test[:, :HIST])  # mg/dL, same windows
+        assert np.allclose(npz["y_test"], raw_test[:, HIST:])
+        assert np.isclose(npz["train_mean"], mu) and np.isclose(npz["train_sd"], sd)
+        assert (npz["fold"] == -1).sum() == 7  # 7 test people
+        assert set(npz["who_validation"]) == set(s["val"])  # same people
+        print("npz keys:", ", ".join(k for k in npz.files if k.startswith("X_")))
+    if args.save:
+        print(f"Saved {save_npz(args.save)}")
     print("AR and GRU both accept the windows. All checks passed.")
