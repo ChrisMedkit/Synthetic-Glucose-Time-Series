@@ -732,11 +732,9 @@ def load_data(
         p: convolve_meals_on_grid(s.index, meals_by_p.get(p)) for p, s in grid.items()
     }
 
-    # Scale glucose identically to `glucose_cv_pipeline.py` (train-only stats).
     log_train = np.log(np.concatenate([grid[p].dropna() for p in split["train"]]))
     mu, sd = float(log_train.mean()), float(log_train.std())
 
-    # Zero-preserving meal channel scaling from training people only (0.0 stays "no meal digesting").
     m_tr_cat = np.concatenate([mgrid[p] for p in split["train"]])
     meal_scale = np.array(
         [
@@ -840,7 +838,6 @@ def _main():
     dt = time.perf_counter() - t0
     print(f"Loaded meal pipeline ({args.source}) in {dt:.2f}s | audit={data['audit']}")
 
-    # 1. Exact split & glucose-window parity with `glucose_cv_pipeline.py`, on the 31/7/7 split and on a CV fold.
     for fold in (None, 0):
         d = data if fold is None else load_data(macro_source=args.source, fold=fold)
         base = base_dp.load_data(fold=fold)
@@ -872,7 +869,6 @@ def _main():
         )
         print(f"{part:12s} {len(set(whom)):3d} people {len(Zm):7,} 2h meal windows")
 
-    # 2. Same-step alignment & leakage check for ARX and GRU.
     Ztr, Mtr, _ = data["train"]
     X_ar, nxt = for_ar(Ztr, Mtr, p=11)
     x_gru, y_gru = for_gru(Ztr, Mtr)
@@ -880,7 +876,6 @@ def _main():
     assert np.allclose(X_ar[:, 0], x_gru[:, HIST - 1, 0], atol=1e-6)
     assert np.allclose(X_ar[:, 11:], x_gru[:, HIST - 1, 1:], atol=1e-6)
 
-    # 3. Verify fast vector subtraction equals brute-force causal masking on a person with multiple meals.
     p_test = int(data["split"]["val"][0])
     s_test = load_person(DATA / f"CGMacros-{p_test:03d}" / f"CGMacros-{p_test:03d}.csv")
     ev_p = data["events"]
@@ -891,7 +886,6 @@ def _main():
     _, mw_fast, _ = timeline_windows(
         {p_test: s_test}, mgrid_p, {p_test: meals_p}, np.array([p_test]), 12, 12
     )
-    # Check one window where a future meal falls inside (t0, t0 + 1h]
     checked = False
     ok = ~np.isnan(s_test.to_numpy())
     run = np.cumsum(~ok)
