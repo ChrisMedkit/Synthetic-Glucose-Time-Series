@@ -57,12 +57,19 @@ from glucose_cv_pipeline import (
     train_stats,
 )
 
-ZIP_PATH = Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros_dateshifted365.zip"  # photos
+ZIP_PATH = (
+    Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros_dateshifted365.zip"
+)  # photos
 CACHE_PATH = Path(__file__).with_name("gemini_meal_cache.jsonl")  # stays local
 PROMPT_VERSION = "v1"  # cache version
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
-MEAL_CHANNELS = ("carb_fast", "carb_slow", "fat_prot_slow", "fiber_slow")  # 4 digestion channels
+MEAL_CHANNELS = (
+    "carb_fast",
+    "carb_slow",
+    "fat_prot_slow",
+    "fiber_slow",
+)  # 4 digestion channels
 DEFAULT_HORIZON = 12  # 1h out
 DEFAULT_MEAL_HORIZON = 12  # 1h after meal
 KERNEL_STEPS = 48  # 4h digestion
@@ -156,7 +163,9 @@ def load_meal_events(zip_path: Path = ZIP_PATH) -> pd.DataFrame:
         d.columns = d.columns.str.strip()
         d["ts"] = pd.to_datetime(d["Timestamp"])
 
-        named = d[d["Meal Type"].notna()].sort_values("ts").reset_index(drop=True)  # logged meals
+        named = (
+            d[d["Meal Type"].notna()].sort_values("ts").reset_index(drop=True)
+        )  # logged meals
         unlabelled = (
             d[d["Meal Type"].isna() & d["Image path"].notna()].sort_values("ts").copy()
         )  # unlogged photos

@@ -1,0 +1,93 @@
+"""Baseline stratified pipeline: just the basics.
+
+Real 5-min Dexcom readings, cleaned, split 31/7/7 by person and diabetes group, cut into
+1h in / 1h out windows in mg/dL. The GRU z-scores with data["mean"] and data["sd"].
+Run with --save to write the shared cgmacros_windows.npz for both models.
+"""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
+from sklearn.model_selection import train_test_split
+
+DATA = Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros"
+NPZ = DATA.parent / "cgmacros_windows.npz"  # shared file
+WIN = 24  # 12 in, 12 out
+
+
+def load_person(f):
+    d = pd.read_csv(f, usecols=["Timestamp", "Dexcom GL"]).dropna()
+    t, g = pd.to_datetime(d["Timestamp"]), d["Dexcom GL"]
+    whole = g.eq(g.round())  # real readings
+    hour, phase = t.dt.floor("h"), t.dt.minute % 5
+    best = (
+        whole.groupby([hour, phase]).mean().unstack().idxmax(axis=1)
+    )  # reading minute
+    keep = whole & phase.eq(hour.map(best))
+    s = pd.Series(g[keep].to_numpy(), t[keep].dt.round("5min")).groupby(level=0).mean()
+    s = s.clip(40, 400).asfreq("5min")  # 5-min grid
+    s[s.diff().abs() > 40] = np.nan  # drop jumps
+    return s
+
+
+def windows(grid, people, step):
+    X, who = [], []
+    for p in sorted(people):
+        v = grid[p].to_numpy()
+        for run in np.split(v, np.flatnonzero(np.isnan(v))):  # cut at gaps
+            run = run[~np.isnan(run)]
+            if len(run) >= WIN:
+                X.append(sliding_window_view(run, WIN)[::step])
+                who += [p] * len(X[-1])
+    return np.concatenate(X), np.array(who)
+
+
+def load_data(seed=0):
+    grid = {
+        int(f.stem[-3:]): load_person(f) for f in sorted(DATA.glob("CGMacros-0*/*.csv"))
+    }
+    a1c = pd.read_csv(DATA / "bio.csv").set_index("subject")["A1c PDL (Lab)"]
+    group = pd.cut(a1c, [0, 5.7, 6.5, 99], right=False, labels=["No", "Pre", "T2"])
+    people = np.array(sorted(grid))
+    rest, test = train_test_split(
+        people, test_size=7, stratify=group[people], random_state=seed
+    )
+    train, val = train_test_split(
+        rest, test_size=7, stratify=group[rest], random_state=seed
+    )
+    readings = np.concatenate([grid[p].dropna() for p in train])  # train only
+    return {
+        "train": windows(grid, train, 1),
+        "val": windows(grid, val, 1),
+        "test": windows(grid, test, 12),  # hourly, once
+        "mean": readings.mean(),
+        "sd": readings.std(),
+    }
+
+
+def save_npz(data, path=NPZ):
+    out = {"train_mean": data["mean"], "train_sd": data["sd"]}
+    for k, name in [("train", "train"), ("val", "validation"), ("test", "test")]:
+        X, who = data[k]
+        out[f"X_{name}"] = X[:, :12].astype("float32")  # 12 in
+        out[f"y_{name}"] = X[:, 12:].astype("float32")  # 12 out
+        out[f"who_{name}"] = who
+    np.savez_compressed(path, **out)  # mg/dL
+    return path
+
+
+if __name__ == "__main__":
+    data = load_data()
+    for k in ("train", "val", "test"):
+        X, who = data[k]
+        assert X.shape[1] == WIN and np.abs(np.diff(X)).max() <= 40  # no gaps crossed
+        print(f"{k:5} {len(set(who)):2} people {len(X):6,} windows")
+    assert not set(data["train"][1]) & set(data["test"][1])  # no leaks
+    print(f"mean {data['mean']:.2f}, sd {data['sd']:.2f} mg/dL")
+    if "--save" in sys.argv:
+        npz = np.load(save_npz(data))
+        assert np.allclose(npz["X_test"], data["test"][0][:, :12])  # saved right
+        print(f"saved {NPZ}")
