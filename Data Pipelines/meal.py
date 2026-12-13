@@ -1,6 +1,6 @@
 """Meal-photo CV pipeline: the with images 5 fold cv pipeline.
 
-This has the same glucose windows, people and folds as glucose_cv_pipeline.py, plus what each
+This has the same glucose windows, people and folds as glucose.py, plus what each
 person ate, so we can check how well the models handle glucose rises around meals. Each meal
 lines up with the glucose window whose history ends at the last 5-minute reading before the
 meal, and we keep it only if it has a full 12 readings in and 12 readings out. Meal info starts
@@ -10,7 +10,7 @@ digestion channels, and any meal after the prediction point is hidden so the mod
 the future.
 
 Use it:
-    from meal_photo_cv_pipeline import load_data, for_ar, for_gru, K
+    from meal import load_data, for_ar, for_gru, K
 
     for i in range(K):                       # tuning: one fit per fold, pool the val scores
         data = load_data(fold=i)             # 30-31 train / 7-8 val people
@@ -22,9 +22,9 @@ Use it:
     data = load_data(macro_source="gemini")  # photo macros (once the cache is full)
 
 Fill the Gemini cache (needs GEMINI_API_KEY or GOOGLE_API_KEY):
-    ~/.venvs/aml/bin/python meal_photo_cv_pipeline.py --extract-gemini --max-new 50
+    ~/.venvs/aml/bin/python meal.py --extract-gemini --max-new 50
 
-Run the checks:  ~/.venvs/aml/bin/python meal_photo_cv_pipeline.py
+Run the checks:  ~/.venvs/aml/bin/python meal.py
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ import requests
 from numpy.lib.stride_tricks import sliding_window_view
 
 # shared glucose cleaning
-from glucose_cv_pipeline import (
+from glucose import (
     DATA,
     HI,
     HIST,
@@ -60,7 +60,7 @@ from glucose_cv_pipeline import (
 ZIP_PATH = (
     Path.home() / "Datasets" / "cgm" / "cgmacros" / "CGMacros_dateshifted365.zip"
 )  # photos
-CACHE_PATH = Path(__file__).with_name("gemini_meal_cache.jsonl")  # stays local
+CACHE_PATH = Path(__file__).with_name("geminicache.jsonl")  # stays local
 PROMPT_VERSION = "v1"  # cache version
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"  # 2.5 retired
 
@@ -518,7 +518,7 @@ def resolve_meal_macros(
     ):
         raise RuntimeError(
             f"No Gemini meal extractions found at {cache_path}. "
-            "Run `python meal_photo_cv_pipeline.py --extract-gemini` with GEMINI_API_KEY, "
+            "Run `python meal.py --extract-gemini` with GEMINI_API_KEY, "
             "or use macro_source='csv_adjusted' / 'hybrid'."
         )
     if (
@@ -631,7 +631,7 @@ def timeline_windows(
     horizon: int,
     step: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Same glucose windows as glucose_cv_pipeline, plus each window's meal channels."""
+    """Same glucose windows as glucose, plus each window's meal channels."""
     total = HIST + horizon
     Z_all, M_all, who = [], [], []
     for p in people:
@@ -884,7 +884,7 @@ def _main():
         print(f"Added {added} Gemini photo extractions to {CACHE_PATH}")
 
     import torch
-    import glucose_cv_pipeline as base_dp
+    import glucose as base_dp
 
     t0 = time.perf_counter()
     data = load_data(macro_source=args.source)
@@ -911,7 +911,7 @@ def _main():
                     f"{part:12s} {len(set(whom)):3d} people {len(Zm):7,} windows (exact glucose match)"
                 )
     print(
-        f"Fold 0 matches glucose_cv_pipeline too ({len(d['split']['val'])} val people)."
+        f"Fold 0 matches glucose too ({len(d['split']['val'])} val people)."
     )
 
     # meal windows
