@@ -10,7 +10,7 @@ with one mean and SD from the training people's readings, then back to mg/dL bef
 The 7 test people stay locked until the final run.
 
 Use it:
-    from glucose_cv_pipeline import load_data, for_ar, for_gru, K
+    from glucose import load_data, for_ar, for_gru, K
 
     for i in range(K):                 # tuning: one fit per fold, pool the val scores
         data = load_data(fold=i)       # 30-31 train / 7-8 val people
@@ -20,9 +20,9 @@ Use it:
     mgdl = final["unscale"](Z)         # back to mg/dL
 
 Write the shared file (mg/dL, my teammate's key names: X_train, y_train, X_validation, ...):
-    ~/.venvs/aml/bin/python glucose_cv_pipeline.py --save      # -> ~/Datasets/cgm/cgmacros/
+    ~/.venvs/aml/bin/python glucose.py --save      # -> ~/Datasets/cgm/cgmacros/
 
-Run the checks:  ~/.venvs/aml/bin/python glucose_cv_pipeline.py
+Run the checks:  ~/.venvs/aml/bin/python glucose.py
 """
 
 from pathlib import Path
