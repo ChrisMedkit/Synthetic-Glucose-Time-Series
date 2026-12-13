@@ -7,7 +7,7 @@ Current proposed pipelines for each model. Similar data loading/prep could be us
 
 | GRU generator | Linear autoregressive model |
 |:---:|:---:|
-| ![GRU pipeline: load CGM data, data cleaning, train GRU, generate traces, evaluate vs real](images/gru.svg) | ![AR(p) pipeline: load CGM data, data cleaning, fit AR(p) per person, generate traces, evaluate vs real](images/ar.svg) |
+| ![GRU pipeline: load CGM data, clean, split and window, train GRU, generate next hour, compare to real people](images/gru.png) | ![AR(11) pipeline: load CGM data, clean, split and window, fit AR(11), generate next hour, compare to real people](images/ar.png) |
 
 
 ## Questions to Answer
