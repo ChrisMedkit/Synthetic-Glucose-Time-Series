@@ -50,7 +50,9 @@ def load_person(file):
     # real readings only
     whole = g.eq(g.round())  # whole numbers
     hour, phase = t.dt.floor("h"), t.dt.minute % 5
-    best = whole.groupby([hour, phase]).mean().unstack().idxmax(axis=1)  # reading minute
+    best = (
+        whole.groupby([hour, phase]).mean().unstack().idxmax(axis=1)
+    )  # reading minute
     keep = whole & phase.eq(hour.map(best))
     s = pd.Series(g[keep].to_numpy(), index=t[keep].dt.round("5min"))
     s = s.groupby(level=0).mean().clip(LO, HI).asfreq("5min")  # 5-min grid
@@ -130,7 +132,9 @@ def make_split(grid, group, seed=0, fold=None, k=K):
 
 def train_stats(grid, split):
     """One mean and SD (mg/dL) from the training people's readings, each reading once."""
-    train = np.concatenate([grid[p].dropna() for p in split["train"]])  # no window overlap
+    train = np.concatenate(
+        [grid[p].dropna() for p in split["train"]]
+    )  # no window overlap
     return float(train.mean()), float(train.std())
 
 
@@ -212,7 +216,10 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Glucose CV pipeline")
     parser.add_argument(
-        "--save", nargs="?", const=NPZ_PATH, metavar="PATH",
+        "--save",
+        nargs="?",
+        const=NPZ_PATH,
+        metavar="PATH",
         help=f"write the shared cgmacros_windows.npz (default {NPZ_PATH})",
     )
     args = parser.parse_args()
@@ -231,9 +238,7 @@ if __name__ == "__main__":
         mg = data["unscale"](X)
         assert X.shape[1] == 24 and np.isfinite(X).all()  # 24, no NaNs
         assert set(who) <= set(s[people])  # no leaks
-        assert (
-            np.abs(np.diff(mg)).max() <= MAX_JUMP + 1e-6
-        )  # no fake jumps
+        assert np.abs(np.diff(mg)).max() <= MAX_JUMP + 1e-6  # no fake jumps
         print(f"{part:12} {len(set(who)):3} people {len(X):7,} windows")
 
     # same target
