@@ -65,6 +65,8 @@ def load_data(seed=0):
         "test": windows(grid, test, 12),  # hourly, once
         "mean": readings.mean(),
         "sd": readings.std(),
+        "grid": grid,  # 5-min readings per person
+        "split": {"train": train, "val": val, "test": test},  # people
     }
 
 
