@@ -62,7 +62,7 @@ ZIP_PATH = (
 )  # photos
 CACHE_PATH = Path(__file__).with_name("gemini_meal_cache.jsonl")  # stays local
 PROMPT_VERSION = "v1"  # cache version
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"  # 2.5 retired
 
 MEAL_CHANNELS = (
     "carb_fast",
@@ -338,7 +338,9 @@ def extract_meal_with_gemini(
             "responseSchema": GEMINI_SCHEMA,  # forced json
         },
     }
-    resp = requests.post(url, params={"key": key}, json=payload, timeout=timeout)
+    resp = requests.post(
+        url, headers={"x-goog-api-key": key}, json=payload, timeout=timeout
+    )  # key out of url
     resp.raise_for_status()
     text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
     return json.loads(text)
