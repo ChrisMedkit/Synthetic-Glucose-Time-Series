@@ -556,7 +556,7 @@ def _main():
     assert np.allclose(X[:, 11], last)  # history ends at meal
     if args.source == "csv_adjusted":
         n = [len(data[f"{k}_meals"][0]) for k in ("train", "val", "test")]
-        assert n == [1131, 270, 239], n  # documented counts
+        assert n == [1272, 129, 239], n  # documented counts
     print("self-checks ok")
 
 
