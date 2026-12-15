@@ -1,6 +1,6 @@
 """Baseline stratified pipeline: just the basics.
 
-Real 5-min Dexcom readings, cleaned, split 31/7/7 by person and diabetes group, cut into
+Real 5-min Dexcom readings, cleaned, split 80/5/15 by person and diabetes group (35/3/7 people), cut into
 1h in / 1h out windows in mg/dL. The GRU z-scores with data["mean"] and data["sd"].
 Run with --save to write the shared cgmacros_windows.npz for both models.
 """
@@ -53,21 +53,22 @@ def load_data(seed=0):
     group = pd.cut(a1c, [0, 5.7, 6.5, 99], right=False, labels=["No", "Pre", "T2"])
     people = np.array(sorted(grid))
     rest, test = train_test_split(
-        people, test_size=7, stratify=group[people], random_state=seed
+        people, test_size=0.15, stratify=group[people], random_state=seed
     )
     train, val = train_test_split(
-        rest, test_size=7, stratify=group[rest], random_state=seed
+        rest, test_size=0.05 / 0.85, stratify=group[rest], random_state=seed  # 5% of all; sklearn rounds up to 3, one per group
     )
     readings = np.concatenate([grid[p].dropna() for p in train])  # train only
-    return {
+    data = {
         "train": windows(grid, train, 1),
-        "val": windows(grid, val, 1),
+        "val": windows(grid, val, 12),  # hourly: no overlapping windows
         "test": windows(grid, test, 12),  # hourly, once
         "mean": readings.mean(),
         "sd": readings.std(),
         "grid": grid,  # 5-min readings per person
         "split": {"train": train, "val": val, "test": test},  # people
     }
+    return data
 
 
 def save_npz(data, path=NPZ):
@@ -77,7 +78,7 @@ def save_npz(data, path=NPZ):
         out[f"X_{name}"] = X[:, :12].astype("float32")  # 12 in
         out[f"y_{name}"] = X[:, 12:].astype("float32")  # 12 out
         out[f"who_{name}"] = who
-    np.savez_compressed(path, **out)  # mg/dL
+    np.savez_compressed(path, **out)
     return path
 
 
