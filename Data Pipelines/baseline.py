@@ -1,8 +1,7 @@
-"""Baseline stratified pipeline: just the basics.
+"""Baseline stratified pipeline
 
 Real 5-min Dexcom readings, cleaned, split 80/5/15 by person and diabetes group (35/3/7 people), cut into
 1h in / 1h out windows in mg/dL. The GRU z-scores with data["mean"] and data["sd"].
-Run with --save to write the shared cgmacros_windows.npz for both models.
 """
 
 import sys
