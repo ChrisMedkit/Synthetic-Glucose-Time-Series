@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Generated data (rebuild with `python "Data Pipelines/baseline.py" --save`)
+*.npz
+
+# Local datasets: CGMacros is CC BY-NC-SA 4.0 and must not be redistributed here
+CGMacros/
+Datasets/
+*.zip
+
+# Gemini photo-macro cache stays local
+geminicache.jsonl
+geminicache*.jsonl
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

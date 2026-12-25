@@ -1,0 +1,21 @@
+Split: test  meals: 239  people: 7  paths per meal: 30  seed: 42
+
+Model            | W1 changes | W1 dPeak |  W1 TTP |  W1 iAUC | MAE dPeak | MAE iAUC
+GRU              |     2.8823 |    32.26 |   13.19 |    814.3 |     40.15 |   1054.2
+Meal-timing GRU  |     1.1912 |    11.63 |    4.06 |    275.9 |     30.29 |    839.8
+MealGRU          |     0.8048 |     7.09 |    2.68 |    157.4 |     28.37 |    784.4
+
+Mean spike metrics by carb tier (cuts at 27 g / 66 g net carbs, tertiles of training meals)
+Tier      n | Source           |  dPeak |   TTP |    iAUC | returned
+low      76 | Observed         |   33.7 |  44.1 |     914 |     0.26
+low      76 | GRU              |   14.1 |  34.5 |     364 |     0.50
+low      76 | Meal-timing GRU  |   36.0 |  43.4 |     943 |     0.26
+low      76 | MealGRU          |   39.4 |  44.7 |    1044 |     0.22
+medium   58 | Observed         |   38.3 |  43.8 |     949 |     0.19
+medium   58 | GRU              |   14.8 |  34.3 |     382 |     0.49
+medium   58 | Meal-timing GRU  |   34.2 |  42.5 |     902 |     0.27
+medium   58 | MealGRU          |   36.7 |  43.6 |     970 |     0.24
+high    105 | Observed         |   60.1 |  51.1 |    1509 |     0.10
+high    105 | GRU              |   13.8 |  33.3 |     368 |     0.51
+high    105 | Meal-timing GRU  |   34.4 |  43.1 |     896 |     0.27
+high    105 | MealGRU          |   41.0 |  44.7 |    1074 |     0.22
