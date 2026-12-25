@@ -1,0 +1,9 @@
+# Tested with Python 3.14
+numpy==2.5.5
+pandas==3.1.2
+scikit-learn==1.9.1
+scipy==1.18.1
+matplotlib==3.11.2
+torch==2.15.0
+requests==2.34.2
+pytest==9.2.0
